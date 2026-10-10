@@ -283,13 +283,15 @@ public static class AnthropicBetaClientExtensions
             List<BetaMessageParam> messageParams = CreateMessageParams(
                 messages,
                 out List<BetaTextBlockParam>? systemMessages,
-                out bool hasHostedFiles
+                out bool hasHostedFiles,
+                out ToolChangeState? toolChanges
             );
             MessageCreateParams createParams = GetMessageCreateParams(
                 messageParams,
                 systemMessages,
                 options,
-                hasHostedFiles
+                hasHostedFiles,
+                toolChanges
             );
 
             // When thinking is enabled, the auto-increased max_tokens may exceed the
@@ -354,13 +356,15 @@ public static class AnthropicBetaClientExtensions
             List<BetaMessageParam> messageParams = CreateMessageParams(
                 messages,
                 out List<BetaTextBlockParam>? systemMessages,
-                out bool hasHostedFiles
+                out bool hasHostedFiles,
+                out ToolChangeState? toolChanges
             );
             MessageCreateParams createParams = GetMessageCreateParams(
                 messageParams,
                 systemMessages,
                 options,
-                hasHostedFiles
+                hasHostedFiles,
+                toolChanges
             );
 
             string? messageId = null;
@@ -640,16 +644,103 @@ public static class AnthropicBetaClientExtensions
             return normalized;
         }
 
+        private static BetaTool ToBetaTool(AIFunctionDeclaration af)
+        {
+            JsonElement inputSchema =
+                AnthropicClientExtensions.JsonSchemaTransformCache.GetOrCreateTransformedSchema(
+                    af
+                );
+            Dictionary<string, JsonElement> schemaData = [];
+            if (inputSchema.ValueKind is JsonValueKind.Object)
+            {
+                foreach (JsonProperty p in inputSchema.EnumerateObject())
+                {
+                    schemaData[p.Name] = p.Value;
+                }
+            }
+
+            BetaTool functionTool = new()
+            {
+                Name = af.Name,
+                Description = af.Description,
+                InputSchema = new InputSchema(schemaData),
+                DeferLoading = GetValue<bool?>(
+                    af,
+                    nameof(BetaTool.DeferLoading)
+                ),
+                Strict = GetValue<bool?>(af, nameof(BetaTool.Strict)),
+                InputExamples = GetValue<List<Dictionary<string, JsonElement>>>(
+                    af,
+                    nameof(BetaTool.InputExamples)
+                ),
+                AllowedCallers = GetValue<
+                    List<ApiEnum<string, BetaToolAllowedCaller>>
+                >(af, nameof(BetaTool.AllowedCallers)),
+            };
+            // cache_control is nullable on the wire: set it only when supplied,
+            // since initializing it to null would serialize an explicit null.
+            // The non-beta CacheControlEphemeral is accepted too (as it is for
+            // message content), so the same value works with both clients.
+            BetaCacheControlEphemeral? cacheControl =
+                GetValue<BetaCacheControlEphemeral>(
+                    af,
+                    nameof(BetaTool.CacheControl)
+                )
+                ?? (
+                    GetValue<Anthropic.Models.Messages.CacheControlEphemeral>(
+                        af,
+                        nameof(BetaTool.CacheControl)
+                    )
+                        is { } nonBetaCacheControl
+                        ? ToBetaCacheControl(nonBetaCacheControl)
+                        : null
+                );
+            if (cacheControl is not null)
+            {
+                functionTool = functionTool with
+                {
+                    CacheControl = cacheControl,
+                };
+            }
+            return functionTool;
+
+            static T? GetValue<T>(AIFunctionDeclaration af, string name) =>
+                af.AdditionalProperties?.TryGetValue(name, out var value)
+                    is true
+                && value is T tValue
+                    ? tValue
+                    : default;
+        }
+
+        /// <summary>Tracks tool changes in the history: a tool whose first change is an addition is introduced by the history.</summary>
+        private sealed class ToolChangeState
+        {
+            private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+            private readonly HashSet<string> _introduced = new(StringComparer.Ordinal);
+
+            public void Record(string name, bool added)
+            {
+                if (_seen.Add(name) && added)
+                {
+                    _introduced.Add(name);
+                }
+            }
+
+            public bool IsIntroduced(string name) => _introduced.Contains(name);
+        }
+
         private static List<BetaMessageParam> CreateMessageParams(
             IEnumerable<ChatMessage> messages,
             out List<BetaTextBlockParam>? systemMessages,
-            out bool hasHostedFiles
+            out bool hasHostedFiles,
+            out ToolChangeState? toolChanges
         )
         {
             List<BetaMessageParam> messageParams = [];
             Dictionary<string, string>? toolsetNames = null;
             systemMessages = null;
             hasHostedFiles = false;
+            toolChanges = null;
 
             foreach (ChatMessage message in NormalizeConsecutiveSystemMessages(messages))
             {
@@ -672,6 +763,26 @@ public static class AnthropicBetaClientExtensions
                             case TextContent tc:
                                 var block = new BetaTextBlockParam { Text = tc.Text };
                                 systemBlocks.Add(WithCacheControlFrom(block, tc));
+                                break;
+
+                            case ToolAdditionContent addition:
+                                (toolChanges ??= new()).Record(addition.Tool.Name, added: true);
+                                systemBlocks.Add(
+                                    new BetaRequestToolAdditionBlock(
+                                        new BetaToolChangeToolDefinitionParam(
+                                            ToBetaTool(addition.Tool)
+                                        )
+                                    )
+                                );
+                                break;
+
+                            case ToolRemovalContent removal:
+                                (toolChanges ??= new()).Record(removal.ToolName, added: false);
+                                systemBlocks.Add(
+                                    new BetaRequestToolRemovalBlock(
+                                        new BetaToolChangeToolReference(removal.ToolName)
+                                    )
+                                );
                                 break;
                         }
                     }
@@ -1223,7 +1334,8 @@ public static class AnthropicBetaClientExtensions
             List<BetaMessageParam> messages,
             List<BetaTextBlockParam>? systemMessages,
             ChatOptions? options,
-            bool hasHostedFiles
+            bool hasHostedFiles,
+            ToolChangeState? toolChanges
         )
         {
             // Get the initial MessageCreateParams, either with a raw representation provided by the options
@@ -1270,6 +1382,12 @@ public static class AnthropicBetaClientExtensions
             if (hasHostedFiles)
             {
                 (betaHeaders ??= []).Add("files-api-2025-04-14");
+            }
+
+            if (toolChanges is not null)
+            {
+                // Inline tool definitions need this beta; it also covers removals by reference.
+                (betaHeaders ??= []).Add("inline-tools-2026-09-15");
             }
 
             // The context_management parameter is beta-gated: if a raw-representation
@@ -1383,71 +1501,13 @@ public static class AnthropicBetaClientExtensions
                                 (createdTools ??= []).Add(raw.Tool);
                                 break;
 
+                            case AIFunctionDeclaration af
+                                when toolChanges?.IsIntroduced(af.Name) is true:
+                                // The history introduces this tool where it was added.
+                                break;
+
                             case AIFunctionDeclaration af:
-                                JsonElement inputSchema =
-                                    AnthropicClientExtensions.JsonSchemaTransformCache.GetOrCreateTransformedSchema(
-                                        af
-                                    );
-                                Dictionary<string, JsonElement> schemaData = [];
-                                if (inputSchema.ValueKind is JsonValueKind.Object)
-                                {
-                                    foreach (JsonProperty p in inputSchema.EnumerateObject())
-                                    {
-                                        schemaData[p.Name] = p.Value;
-                                    }
-                                }
-
-                                BetaTool functionTool = new()
-                                {
-                                    Name = af.Name,
-                                    Description = af.Description,
-                                    InputSchema = new InputSchema(schemaData),
-                                    DeferLoading = GetValue<bool?>(
-                                        af,
-                                        nameof(BetaTool.DeferLoading)
-                                    ),
-                                    Strict = GetValue<bool?>(af, nameof(BetaTool.Strict)),
-                                    InputExamples = GetValue<List<Dictionary<string, JsonElement>>>(
-                                        af,
-                                        nameof(BetaTool.InputExamples)
-                                    ),
-                                    AllowedCallers = GetValue<
-                                        List<ApiEnum<string, BetaToolAllowedCaller>>
-                                    >(af, nameof(BetaTool.AllowedCallers)),
-                                };
-                                // cache_control is nullable on the wire: set it only when supplied,
-                                // since initializing it to null would serialize an explicit null.
-                                // The non-beta CacheControlEphemeral is accepted too (as it is for
-                                // message content), so the same value works with both clients.
-                                BetaCacheControlEphemeral? cacheControl =
-                                    GetValue<BetaCacheControlEphemeral>(
-                                        af,
-                                        nameof(BetaTool.CacheControl)
-                                    )
-                                    ?? (
-                                        GetValue<Anthropic.Models.Messages.CacheControlEphemeral>(
-                                            af,
-                                            nameof(BetaTool.CacheControl)
-                                        )
-                                            is { } nonBetaCacheControl
-                                            ? ToBetaCacheControl(nonBetaCacheControl)
-                                            : null
-                                    );
-                                if (cacheControl is not null)
-                                {
-                                    functionTool = functionTool with
-                                    {
-                                        CacheControl = cacheControl,
-                                    };
-                                }
-                                (createdTools ??= []).Add(functionTool);
-
-                                static T? GetValue<T>(AIFunctionDeclaration af, string name) =>
-                                    af.AdditionalProperties?.TryGetValue(name, out var value)
-                                        is true
-                                    && value is T tValue
-                                        ? tValue
-                                        : default;
+                                (createdTools ??= []).Add(ToBetaTool(af));
                                 break;
 
                             case HostedWebSearchTool:
